@@ -1,0 +1,1100 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-http2`: Sans-I/O RFC 9113 HTTP/2 binary framing, flow-control state machine,
+//! and RFC 7541 HPACK header compression (61-entry static table, dynamic FIFO table,
+//! and 257-symbol canonical Huffman codec) for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+pub mod hpack_huffman;
+
+use crate::hpack_huffman::{HuffmanDecodeTree, hpack_huffman_encode};
+use std::collections::{BTreeMap, VecDeque};
+use std::string::String;
+use std::vec::Vec;
+
+pub const CLIENT_CONNECTION_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const DEFAULT_INITIAL_WINDOW_SIZE: i32 = 65_535;
+pub const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
+pub const MAX_ALLOWED_FRAME_SIZE: usize = 16_777_215;
+
+pub const FRAME_DATA: u8 = 0x0;
+pub const FRAME_HEADERS: u8 = 0x1;
+pub const FRAME_PRIORITY: u8 = 0x2;
+pub const FRAME_RST_STREAM: u8 = 0x3;
+pub const FRAME_SETTINGS: u8 = 0x4;
+pub const FRAME_PUSH_PROMISE: u8 = 0x5;
+pub const FRAME_PING: u8 = 0x6;
+pub const FRAME_GOAWAY: u8 = 0x7;
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8;
+pub const FRAME_CONTINUATION: u8 = 0x9;
+
+pub const FLAG_END_STREAM: u8 = 0x1;
+pub const FLAG_ACK: u8 = 0x1;
+pub const FLAG_END_HEADERS: u8 = 0x4;
+pub const FLAG_PADDED: u8 = 0x8;
+pub const FLAG_PRIORITY: u8 = 0x20;
+
+pub const SETTING_HEADER_TABLE_SIZE: u16 = 0x1;
+pub const SETTING_ENABLE_PUSH: u16 = 0x2;
+pub const SETTING_MAX_CONCURRENT_STREAMS: u16 = 0x3;
+pub const SETTING_INITIAL_WINDOW_SIZE: u16 = 0x4;
+pub const SETTING_MAX_FRAME_SIZE: u16 = 0x5;
+pub const SETTING_MAX_HEADER_LIST_SIZE: u16 = 0x6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H2Error {
+    FrameSizeError,
+    ProtocolError,
+    FlowControlError,
+    CompressionError,
+    InvalidUtf8,
+    BufferOverflow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderField {
+    pub name: String,
+    pub value: String,
+    pub sensitive: bool,
+}
+
+impl HeaderField {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> HeaderField {
+        HeaderField {
+            name: name.into(),
+            value: value.into(),
+            sensitive: false,
+        }
+    }
+
+    pub fn sensitive(name: impl Into<String>, value: impl Into<String>) -> HeaderField {
+        HeaderField {
+            name: name.into(),
+            value: value.into(),
+            sensitive: true,
+        }
+    }
+
+    pub fn hpack_size(&self) -> usize {
+        self.name.len() + self.value.len() + 32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. RFC 7541 HPACK Static Table, Dynamic Table, Integer & String Codecs
+// ---------------------------------------------------------------------------
+
+const STATIC_TABLE: [(&str, &str); 61] = [
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
+];
+
+pub fn encode_hpack_int(mut value: usize, prefix_bits: u8, first_byte_mask: u8, out: &mut Vec<u8>) {
+    let max_prefix = (1usize << prefix_bits) - 1;
+    if value < max_prefix {
+        out.push(first_byte_mask | (value as u8));
+        return;
+    }
+    out.push(first_byte_mask | (max_prefix as u8));
+    value -= max_prefix;
+    while value >= 128 {
+        out.push(((value & 0x7F) as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+pub fn decode_hpack_int(buf: &[u8], prefix_bits: u8) -> Result<(usize, usize), H2Error> {
+    if buf.is_empty() {
+        return Err(H2Error::CompressionError);
+    }
+    let max_prefix = (1usize << prefix_bits) - 1;
+    let mut val = (buf[0] as usize) & max_prefix;
+    if val < max_prefix {
+        return Ok((val, 1));
+    }
+    let mut shift = 0u32;
+    let mut pos = 1usize;
+    loop {
+        if pos >= buf.len() || shift > 28 {
+            return Err(H2Error::CompressionError);
+        }
+        let b = buf[pos];
+        pos += 1;
+        let add = ((b & 0x7F) as usize)
+            .checked_shl(shift)
+            .ok_or(H2Error::CompressionError)?;
+        val = val.checked_add(add).ok_or(H2Error::CompressionError)?;
+        if (b & 0x80) == 0 {
+            return Ok((val, pos));
+        }
+        shift += 7;
+    }
+}
+
+fn encode_hpack_str(s: &str, use_huffman: bool, out: &mut Vec<u8>) {
+    if use_huffman {
+        let h = hpack_huffman_encode(s.as_bytes());
+        encode_hpack_int(h.len(), 7, 0x80, out);
+        out.extend_from_slice(&h);
+    } else {
+        let raw = s.as_bytes();
+        encode_hpack_int(raw.len(), 7, 0x00, out);
+        out.extend_from_slice(raw);
+    }
+}
+
+struct DynamicTable {
+    entries: VecDeque<HeaderField>,
+    current_size: usize,
+    max_size: usize,
+    hard_limit: usize,
+}
+
+impl DynamicTable {
+    fn new(max_size: usize) -> DynamicTable {
+        DynamicTable {
+            entries: VecDeque::new(),
+            current_size: 0,
+            max_size,
+            hard_limit: max_size,
+        }
+    }
+
+    fn set_max_size(&mut self, new_max: usize) -> Result<(), H2Error> {
+        if new_max > self.hard_limit {
+            return Err(H2Error::CompressionError);
+        }
+        self.max_size = new_max;
+        self.evict_to_fit(0);
+        Ok(())
+    }
+
+    fn evict_to_fit(&mut self, needed: usize) {
+        while !self.entries.is_empty() && self.current_size + needed > self.max_size {
+            if let Some(removed) = self.entries.pop_back() {
+                self.current_size = self.current_size.saturating_sub(removed.hpack_size());
+            }
+        }
+    }
+
+    fn insert(&mut self, field: HeaderField) {
+        let sz = field.hpack_size();
+        if sz > self.max_size {
+            self.entries.clear();
+            self.current_size = 0;
+            return;
+        }
+        self.evict_to_fit(sz);
+        self.current_size += sz;
+        self.entries.push_front(field);
+    }
+
+    fn get(&self, dyn_one_based: usize) -> Option<&HeaderField> {
+        self.entries.get(dyn_one_based.checked_sub(1)?)
+    }
+}
+
+pub struct HpackDecoder {
+    dyn_table: DynamicTable,
+    huff_tree: HuffmanDecodeTree,
+}
+
+impl HpackDecoder {
+    pub fn new(max_table_size: usize) -> HpackDecoder {
+        HpackDecoder {
+            dyn_table: DynamicTable::new(max_table_size),
+            huff_tree: HuffmanDecodeTree::build(),
+        }
+    }
+
+    fn lookup_index(&self, idx: usize) -> Result<(String, String), H2Error> {
+        if idx == 0 {
+            return Err(H2Error::CompressionError);
+        }
+        if idx <= STATIC_TABLE.len() {
+            let (n, v) = STATIC_TABLE[idx - 1];
+            Ok((String::from(n), String::from(v)))
+        } else {
+            let d = self
+                .dyn_table
+                .get(idx - STATIC_TABLE.len())
+                .ok_or(H2Error::CompressionError)?;
+            Ok((d.name.clone(), d.value.clone()))
+        }
+    }
+
+    fn decode_string(&self, buf: &[u8]) -> Result<(String, usize), H2Error> {
+        if buf.is_empty() {
+            return Err(H2Error::CompressionError);
+        }
+        let is_huff = (buf[0] & 0x80) != 0;
+        let (len, hdr_used) = decode_hpack_int(buf, 7)?;
+        if hdr_used.saturating_add(len) > buf.len() {
+            return Err(H2Error::CompressionError);
+        }
+        let raw = &buf[hdr_used..hdr_used + len];
+        let bytes = if is_huff {
+            self.huff_tree.decode(raw).ok_or(H2Error::CompressionError)?
+        } else {
+            raw.to_vec()
+        };
+        let s = String::from_utf8(bytes).map_err(|_| H2Error::InvalidUtf8)?;
+        Ok((s, hdr_used + len))
+    }
+
+    pub fn decode_block(&mut self, block: &[u8]) -> Result<Vec<HeaderField>, H2Error> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut allow_size_update = true;
+
+        while pos < block.len() {
+            let first = block[pos];
+            if (first & 0x80) != 0 {
+                // 1xxxxxxx: Indexed Header Field
+                allow_size_update = false;
+                let (idx, used) = decode_hpack_int(&block[pos..], 7)?;
+                pos += used;
+                let (name, value) = self.lookup_index(idx)?;
+                out.push(HeaderField::new(name, value));
+            } else if (first & 0x40) != 0 {
+                // 01xxxxxx: Literal Header Field with Incremental Indexing
+                allow_size_update = false;
+                let (name_idx, used) = decode_hpack_int(&block[pos..], 6)?;
+                pos += used;
+                let name = if name_idx == 0 {
+                    let (n, n_used) = self.decode_string(&block[pos..])?;
+                    pos += n_used;
+                    n
+                } else {
+                    self.lookup_index(name_idx)?.0
+                };
+                let (value, v_used) = self.decode_string(&block[pos..])?;
+                pos += v_used;
+                let hf = HeaderField::new(name, value);
+                self.dyn_table.insert(hf.clone());
+                out.push(hf);
+            } else if (first & 0x20) != 0 {
+                // 001xxxxx: Dynamic Table Size Update (only valid at start of header block!)
+                if !allow_size_update {
+                    return Err(H2Error::CompressionError);
+                }
+                let (new_sz, used) = decode_hpack_int(&block[pos..], 5)?;
+                pos += used;
+                self.dyn_table.set_max_size(new_sz)?;
+            } else {
+                // 0000xxxx (Without Indexing) or 0001xxxx (Never Indexed)
+                allow_size_update = false;
+                let sensitive = (first & 0x10) != 0;
+                let (name_idx, used) = decode_hpack_int(&block[pos..], 4)?;
+                pos += used;
+                let name = if name_idx == 0 {
+                    let (n, n_used) = self.decode_string(&block[pos..])?;
+                    pos += n_used;
+                    n
+                } else {
+                    self.lookup_index(name_idx)?.0
+                };
+                let (value, v_used) = self.decode_string(&block[pos..])?;
+                pos += v_used;
+                out.push(HeaderField {
+                    name,
+                    value,
+                    sensitive,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub struct HpackEncoder {
+    dyn_table: DynamicTable,
+    use_huffman: bool,
+}
+
+impl HpackEncoder {
+    pub fn new(max_table_size: usize, use_huffman: bool) -> HpackEncoder {
+        HpackEncoder {
+            dyn_table: DynamicTable::new(max_table_size),
+            use_huffman,
+        }
+    }
+
+    fn find_match(&self, name: &str, value: &str) -> (Option<usize>, Option<usize>) {
+        let mut name_only = None;
+        for (i, &(sn, sv)) in STATIC_TABLE.iter().enumerate() {
+            let idx = i + 1;
+            if sn == name {
+                if sv == value {
+                    return (Some(idx), Some(idx));
+                }
+                if name_only.is_none() {
+                    name_only = Some(idx);
+                }
+            }
+        }
+        for (i, df) in self.dyn_table.entries.iter().enumerate() {
+            let idx = STATIC_TABLE.len() + 1 + i;
+            if df.name == name {
+                if df.value == value {
+                    return (Some(idx), Some(idx));
+                }
+                if name_only.is_none() {
+                    name_only = Some(idx);
+                }
+            }
+        }
+        (None, name_only)
+    }
+
+    pub fn encode_block(&mut self, headers: &[HeaderField], out: &mut Vec<u8>) {
+        for hf in headers {
+            if hf.sensitive {
+                let (_, name_idx) = self.find_match(&hf.name, &hf.value);
+                if let Some(ni) = name_idx {
+                    encode_hpack_int(ni, 4, 0x10, out);
+                } else {
+                    out.push(0x10);
+                    encode_hpack_str(&hf.name, self.use_huffman, out);
+                }
+                encode_hpack_str(&hf.value, self.use_huffman, out);
+                continue;
+            }
+
+            let (full_match, name_match) = self.find_match(&hf.name, &hf.value);
+            if let Some(idx) = full_match {
+                encode_hpack_int(idx, 7, 0x80, out);
+            } else {
+                if let Some(ni) = name_match {
+                    encode_hpack_int(ni, 6, 0x40, out);
+                } else {
+                    out.push(0x40);
+                    encode_hpack_str(&hf.name, self.use_huffman, out);
+                }
+                encode_hpack_str(&hf.value, self.use_huffman, out);
+                self.dyn_table.insert(hf.clone());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. RFC 9113 HTTP/2 9-Byte Frame Codec
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H2RawFrame {
+    pub frame_type: u8,
+    pub flags: u8,
+    pub stream_id: u32,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_h2_frame(
+    frame_type: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: &[u8],
+    max_frame_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), H2Error> {
+    if payload.len() > max_frame_size || payload.len() > MAX_ALLOWED_FRAME_SIZE {
+        return Err(H2Error::FrameSizeError);
+    }
+    let len = payload.len();
+    out.reserve(9 + len);
+    out.push(((len >> 16) & 0xFF) as u8);
+    out.push(((len >> 8) & 0xFF) as u8);
+    out.push((len & 0xFF) as u8);
+    out.push(frame_type);
+    out.push(flags);
+    out.extend_from_slice(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+pub struct H2FrameDecoder {
+    buf: Vec<u8>,
+    read_pos: usize,
+    max_frame_size: usize,
+}
+
+impl H2FrameDecoder {
+    pub fn new() -> H2FrameDecoder {
+        H2FrameDecoder {
+            buf: Vec::new(),
+            read_pos: 0,
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+        }
+    }
+
+    pub fn set_max_frame_size(&mut self, max_frame_size: usize) -> Result<(), H2Error> {
+        if !(DEFAULT_MAX_FRAME_SIZE..=MAX_ALLOWED_FRAME_SIZE).contains(&max_frame_size) {
+            return Err(H2Error::ProtocolError);
+        }
+        self.max_frame_size = max_frame_size;
+        Ok(())
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), H2Error> {
+        let pending = self.buf.len() - self.read_pos;
+        if pending.saturating_add(bytes.len()) > (self.max_frame_size + 9) * 4 {
+            return Err(H2Error::BufferOverflow);
+        }
+        if self.read_pos > 0 && self.read_pos >= self.buf.len() / 2 {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<H2RawFrame>, H2Error> {
+        let slice = &self.buf[self.read_pos..];
+        if slice.len() < 9 {
+            return Ok(None);
+        }
+        let len = ((slice[0] as usize) << 16) | ((slice[1] as usize) << 8) | (slice[2] as usize);
+        if len > self.max_frame_size {
+            return Err(H2Error::FrameSizeError);
+        }
+        if slice.len() < 9 + len {
+            return Ok(None);
+        }
+        let frame_type = slice[3];
+        let flags = slice[4];
+        let stream_id =
+            u32::from_be_bytes([slice[5], slice[6], slice[7], slice[8]]) & 0x7FFF_FFFF;
+        let payload = slice[9..9 + len].to_vec();
+
+        // Validate core RFC 9113 stream-id & length invariants
+        match frame_type {
+            FRAME_SETTINGS => {
+                if stream_id != 0 {
+                    return Err(H2Error::ProtocolError);
+                }
+                if (flags & FLAG_ACK) != 0 && len != 0 {
+                    return Err(H2Error::FrameSizeError);
+                }
+                if len % 6 != 0 {
+                    return Err(H2Error::FrameSizeError);
+                }
+            }
+            FRAME_PING => {
+                if stream_id != 0 || len != 8 {
+                    return Err(H2Error::FrameSizeError);
+                }
+            }
+            FRAME_GOAWAY => {
+                if stream_id != 0 || len < 8 {
+                    return Err(H2Error::ProtocolError);
+                }
+            }
+            FRAME_WINDOW_UPDATE => {
+                if len != 4 {
+                    return Err(H2Error::FrameSizeError);
+                }
+                let inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    & 0x7FFF_FFFF;
+                if inc == 0 {
+                    return Err(H2Error::ProtocolError);
+                }
+            }
+            FRAME_DATA | FRAME_HEADERS | FRAME_CONTINUATION | FRAME_RST_STREAM => {
+                if stream_id == 0 {
+                    return Err(H2Error::ProtocolError);
+                }
+                if frame_type == FRAME_RST_STREAM && len != 4 {
+                    return Err(H2Error::FrameSizeError);
+                }
+            }
+            _ => {}
+        }
+
+        self.read_pos += 9 + len;
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        }
+
+        Ok(Some(H2RawFrame {
+            frame_type,
+            flags,
+            stream_id,
+            payload,
+        }))
+    }
+}
+
+impl Default for H2FrameDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sans-I/O Multiplexed HTTP/2 Client Connection (`H2ClientConn`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum H2Event {
+    SettingsAck,
+    Headers {
+        stream_id: u32,
+        headers: Vec<HeaderField>,
+        end_stream: bool,
+    },
+    Data {
+        stream_id: u32,
+        data: Vec<u8>,
+        end_stream: bool,
+    },
+    StreamReset {
+        stream_id: u32,
+        error_code: u32,
+    },
+    GoAway {
+        last_stream_id: u32,
+        error_code: u32,
+    },
+    Pong([u8; 8]),
+}
+
+pub struct H2ClientConn {
+    decoder: H2FrameDecoder,
+    hpack_enc: HpackEncoder,
+    hpack_dec: HpackDecoder,
+    tx_buf: Vec<u8>,
+    next_stream_id: u32,
+    peer_max_frame_size: usize,
+    peer_initial_window: i32,
+    conn_send_window: i64,
+    stream_send_windows: BTreeMap<u32, i64>,
+    pending_header_frag: Option<(u32, bool, Vec<u8>)>,
+}
+
+impl H2ClientConn {
+    pub fn connect(enable_huffman: bool) -> H2ClientConn {
+        let mut tx = Vec::with_capacity(64);
+        tx.extend_from_slice(CLIENT_CONNECTION_PREFACE);
+        // Initial SETTINGS: ENABLE_PUSH = 0
+        let mut settings_payload = [0u8; 6];
+        settings_payload[0..2].copy_from_slice(&SETTING_ENABLE_PUSH.to_be_bytes());
+        settings_payload[2..6].copy_from_slice(&0u32.to_be_bytes());
+        let _ = encode_h2_frame(
+            FRAME_SETTINGS,
+            0,
+            0,
+            &settings_payload,
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut tx,
+        );
+
+        H2ClientConn {
+            decoder: H2FrameDecoder::new(),
+            hpack_enc: HpackEncoder::new(4096, enable_huffman),
+            hpack_dec: HpackDecoder::new(4096),
+            tx_buf: tx,
+            next_stream_id: 1,
+            peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            peer_initial_window: DEFAULT_INITIAL_WINDOW_SIZE,
+            conn_send_window: DEFAULT_INITIAL_WINDOW_SIZE as i64,
+            stream_send_windows: BTreeMap::new(),
+            pending_header_frag: None,
+        }
+    }
+
+    pub fn take_tx(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.tx_buf)
+    }
+
+    pub fn open_request(
+        &mut self,
+        method: &str,
+        scheme: &str,
+        authority: &str,
+        path: &str,
+        extra_headers: &[HeaderField],
+        body: Option<&[u8]>,
+    ) -> Result<u32, H2Error> {
+        let stream_id = self.next_stream_id;
+        self.next_stream_id += 2;
+        self.stream_send_windows
+            .insert(stream_id, self.peer_initial_window as i64);
+
+        let mut all_headers = Vec::with_capacity(4 + extra_headers.len());
+        all_headers.push(HeaderField::new(":method", method));
+        all_headers.push(HeaderField::new(":scheme", scheme));
+        all_headers.push(HeaderField::new(":authority", authority));
+        all_headers.push(HeaderField::new(":path", path));
+        all_headers.extend_from_slice(extra_headers);
+
+        let mut block = Vec::new();
+        self.hpack_enc.encode_block(&all_headers, &mut block);
+
+        let has_body = body.map(|b| !b.is_empty()).unwrap_or(false);
+        let mut h_flags = FLAG_END_HEADERS;
+        if !has_body {
+            h_flags |= FLAG_END_STREAM;
+        }
+        encode_h2_frame(
+            FRAME_HEADERS,
+            h_flags,
+            stream_id,
+            &block,
+            self.peer_max_frame_size,
+            &mut self.tx_buf,
+        )?;
+
+        if let Some(data) = body {
+            if !data.is_empty() {
+                self.send_data(stream_id, data, true)?;
+            }
+        }
+        Ok(stream_id)
+    }
+
+    pub fn send_data(&mut self, stream_id: u32, mut data: &[u8], end_stream: bool) -> Result<(), H2Error> {
+        let total = data.len() as i64;
+        let sw = self
+            .stream_send_windows
+            .get(&stream_id)
+            .copied()
+            .unwrap_or(self.peer_initial_window as i64);
+        if total > self.conn_send_window || total > sw {
+            return Err(H2Error::FlowControlError);
+        }
+        self.conn_send_window -= total;
+        self.stream_send_windows.insert(stream_id, sw - total);
+
+        if data.is_empty() {
+            let flags = if end_stream { FLAG_END_STREAM } else { 0 };
+            return encode_h2_frame(
+                FRAME_DATA,
+                flags,
+                stream_id,
+                &[],
+                self.peer_max_frame_size,
+                &mut self.tx_buf,
+            );
+        }
+
+        while !data.is_empty() {
+            let chunk_len = data.len().min(self.peer_max_frame_size);
+            let is_last = chunk_len == data.len();
+            let flags = if is_last && end_stream {
+                FLAG_END_STREAM
+            } else {
+                0
+            };
+            encode_h2_frame(
+                FRAME_DATA,
+                flags,
+                stream_id,
+                &data[..chunk_len],
+                self.peer_max_frame_size,
+                &mut self.tx_buf,
+            )?;
+            data = &data[chunk_len..];
+        }
+        Ok(())
+    }
+
+    pub fn feed_bytes(&mut self, bytes: &[u8], out_events: &mut Vec<H2Event>) -> Result<(), H2Error> {
+        self.decoder.feed(bytes)?;
+        while let Some(frame) = self.decoder.next_frame()? {
+            // If awaiting CONTINUATION, RFC 9113 §6.10 forbids any interleaved frame!
+            if let Some((expected_sid, end_stream, mut accum)) = self.pending_header_frag.take() {
+                if frame.frame_type != FRAME_CONTINUATION || frame.stream_id != expected_sid {
+                    return Err(H2Error::ProtocolError);
+                }
+                accum.extend_from_slice(&frame.payload);
+                if (frame.flags & FLAG_END_HEADERS) != 0 {
+                    let headers = self.hpack_dec.decode_block(&accum)?;
+                    out_events.push(H2Event::Headers {
+                        stream_id: expected_sid,
+                        headers,
+                        end_stream,
+                    });
+                } else {
+                    self.pending_header_frag = Some((expected_sid, end_stream, accum));
+                }
+                continue;
+            }
+
+            match frame.frame_type {
+                FRAME_SETTINGS => {
+                    if (frame.flags & FLAG_ACK) != 0 {
+                        out_events.push(H2Event::SettingsAck);
+                    } else {
+                        for pair in frame.payload.chunks_exact(6) {
+                            let id = u16::from_be_bytes([pair[0], pair[1]]);
+                            let val = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
+                            match id {
+                                SETTING_INITIAL_WINDOW_SIZE => {
+                                    if val > 0x7FFF_FFFF {
+                                        return Err(H2Error::FlowControlError);
+                                    }
+                                    let delta = (val as i64) - (self.peer_initial_window as i64);
+                                    self.peer_initial_window = val as i32;
+                                    for w in self.stream_send_windows.values_mut() {
+                                        *w += delta;
+                                    }
+                                }
+                                SETTING_MAX_FRAME_SIZE => {
+                                    let sz = val as usize;
+                                    if !(DEFAULT_MAX_FRAME_SIZE..=MAX_ALLOWED_FRAME_SIZE)
+                                        .contains(&sz)
+                                    {
+                                        return Err(H2Error::ProtocolError);
+                                    }
+                                    self.peer_max_frame_size = sz;
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Auto-send SETTINGS ACK
+                        encode_h2_frame(
+                            FRAME_SETTINGS,
+                            FLAG_ACK,
+                            0,
+                            &[],
+                            self.peer_max_frame_size,
+                            &mut self.tx_buf,
+                        )?;
+                    }
+                }
+                FRAME_PING => {
+                    let mut opaque = [0u8; 8];
+                    opaque.copy_from_slice(&frame.payload);
+                    if (frame.flags & FLAG_ACK) != 0 {
+                        out_events.push(H2Event::Pong(opaque));
+                    } else {
+                        encode_h2_frame(
+                            FRAME_PING,
+                            FLAG_ACK,
+                            0,
+                            &opaque,
+                            self.peer_max_frame_size,
+                            &mut self.tx_buf,
+                        )?;
+                    }
+                }
+                FRAME_WINDOW_UPDATE => {
+                    let inc = (u32::from_be_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]) & 0x7FFF_FFFF) as i64;
+                    if frame.stream_id == 0 {
+                        self.conn_send_window += inc;
+                    } else if let Some(w) = self.stream_send_windows.get_mut(&frame.stream_id) {
+                        *w += inc;
+                    }
+                }
+                FRAME_HEADERS => {
+                    let mut slice = frame.payload.as_slice();
+                    let pad_len = if (frame.flags & FLAG_PADDED) != 0 {
+                        if slice.is_empty() {
+                            return Err(H2Error::ProtocolError);
+                        }
+                        let p = slice[0] as usize;
+                        slice = &slice[1..];
+                        p
+                    } else {
+                        0
+                    };
+                    if (frame.flags & FLAG_PRIORITY) != 0 {
+                        if slice.len() < 5 {
+                            return Err(H2Error::FrameSizeError);
+                        }
+                        slice = &slice[5..];
+                    }
+                    if pad_len > slice.len() {
+                        return Err(H2Error::ProtocolError);
+                    }
+                    let block = &slice[..slice.len() - pad_len];
+                    let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
+                    if (frame.flags & FLAG_END_HEADERS) != 0 {
+                        let headers = self.hpack_dec.decode_block(block)?;
+                        out_events.push(H2Event::Headers {
+                            stream_id: frame.stream_id,
+                            headers,
+                            end_stream,
+                        });
+                    } else {
+                        self.pending_header_frag =
+                            Some((frame.stream_id, end_stream, block.to_vec()));
+                    }
+                }
+                FRAME_DATA => {
+                    let mut slice = frame.payload.as_slice();
+                    if (frame.flags & FLAG_PADDED) != 0 {
+                        if slice.is_empty() {
+                            return Err(H2Error::ProtocolError);
+                        }
+                        let p = slice[0] as usize;
+                        slice = &slice[1..];
+                        if p > slice.len() {
+                            return Err(H2Error::ProtocolError);
+                        }
+                        slice = &slice[..slice.len() - p];
+                    }
+                    if !frame.payload.is_empty() {
+                        let inc = (frame.payload.len() as u32).to_be_bytes();
+                        let _ = encode_h2_frame(
+                            FRAME_WINDOW_UPDATE,
+                            0,
+                            0,
+                            &inc,
+                            self.peer_max_frame_size,
+                            &mut self.tx_buf,
+                        );
+                        let _ = encode_h2_frame(
+                            FRAME_WINDOW_UPDATE,
+                            0,
+                            frame.stream_id,
+                            &inc,
+                            self.peer_max_frame_size,
+                            &mut self.tx_buf,
+                        );
+                    }
+                    out_events.push(H2Event::Data {
+                        stream_id: frame.stream_id,
+                        data: slice.to_vec(),
+                        end_stream: (frame.flags & FLAG_END_STREAM) != 0,
+                    });
+                }
+                FRAME_RST_STREAM => {
+                    let code = u32::from_be_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]);
+                    out_events.push(H2Event::StreamReset {
+                        stream_id: frame.stream_id,
+                        error_code: code,
+                    });
+                }
+                FRAME_GOAWAY => {
+                    let last_sid = u32::from_be_bytes([
+                        frame.payload[0],
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ]) & 0x7FFF_FFFF;
+                    let code = u32::from_be_bytes([
+                        frame.payload[4],
+                        frame.payload[5],
+                        frame.payload[6],
+                        frame.payload[7],
+                    ]);
+                    out_events.push(H2Event::GoAway {
+                        last_stream_id: last_sid,
+                        error_code: code,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc7541_appendix_c_hpack_huffman_and_dynamic_table_vectors() {
+        // RFC 7541 Appendix C.1.2: integer 1337 with 5-bit prefix -> 1f 9a 0a
+        let mut int_buf = Vec::new();
+        encode_hpack_int(1337, 5, 0x00, &mut int_buf);
+        assert_eq!(int_buf, vec![0x1f, 0x9a, 0x0a]);
+        assert_eq!(decode_hpack_int(&int_buf, 5).unwrap(), (1337, 3));
+
+        // RFC 7541 Appendix C.4.1 First Request (with Huffman coding!):
+        // :method: GET (0x82), :scheme: http (0x86), :path: / (0x84), :authority: www.example.com
+        // Exact RFC 7541 Appendix C.4.1 wire hex:
+        // 8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff
+        let c4_1 = [
+            0x82u8, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab,
+            0x90, 0xf4, 0xff,
+        ];
+        let mut enc = HpackEncoder::new(4096, true);
+        let req1 = vec![
+            HeaderField::new(":method", "GET"),
+            HeaderField::new(":scheme", "http"),
+            HeaderField::new(":path", "/"),
+            HeaderField::new(":authority", "www.example.com"),
+        ];
+        let mut wire1 = Vec::new();
+        enc.encode_block(&req1, &mut wire1);
+        assert_eq!(wire1, c4_1);
+
+        let mut dec = HpackDecoder::new(4096);
+        let parsed1 = dec.decode_block(&c4_1).unwrap();
+        assert_eq!(parsed1, req1);
+
+        // RFC 7541 Appendix C.4.2 Second Request (reuses dynamic entry 62 for :authority: www.example.com!):
+        // Exact RFC 7541 Appendix C.4.2 wire hex: 8286 84be 5886 a8eb 1064 9cbf
+        let c4_2 = [
+            0x82u8, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf,
+        ];
+        let req2 = vec![
+            HeaderField::new(":method", "GET"),
+            HeaderField::new(":scheme", "http"),
+            HeaderField::new(":path", "/"),
+            HeaderField::new(":authority", "www.example.com"),
+            HeaderField::new("cache-control", "no-cache"),
+        ];
+        let mut wire2 = Vec::new();
+        enc.encode_block(&req2, &mut wire2);
+        assert_eq!(wire2, c4_2);
+        assert_eq!(dec.decode_block(&c4_2).unwrap(), req2);
+    }
+
+    #[test]
+    fn rfc9113_h2_client_preface_settings_continuation_and_data_flow() {
+        let mut conn = H2ClientConn::connect(true);
+        let init_tx = conn.take_tx();
+        assert!(init_tx.starts_with(CLIENT_CONNECTION_PREFACE));
+
+        let sid = conn
+            .open_request(
+                "POST",
+                "https",
+                "rpc.example.org",
+                "/Service/Call",
+                &[HeaderField::new("content-type", "application/grpc")],
+                Some(b"\x00\x00\x00\x00\x03abc"),
+            )
+            .unwrap();
+        assert_eq!(sid, 1);
+        let req_frames = conn.take_tx();
+        assert!(!req_frames.is_empty());
+
+        // Simulate server sending SETTINGS + split HEADERS + CONTINUATION + DATA
+        let mut srv_wire = Vec::new();
+        encode_h2_frame(FRAME_SETTINGS, 0, 0, &[], DEFAULT_MAX_FRAME_SIZE, &mut srv_wire).unwrap();
+
+        let mut srv_enc = HpackEncoder::new(4096, true);
+        let mut resp_hdr_block = Vec::new();
+        srv_enc.encode_block(
+            &[
+                HeaderField::new(":status", "200"),
+                HeaderField::new("content-type", "application/grpc"),
+            ],
+            &mut resp_hdr_block,
+        );
+        let mid = resp_hdr_block.len() / 2;
+        encode_h2_frame(
+            FRAME_HEADERS,
+            0,
+            1,
+            &resp_hdr_block[..mid],
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut srv_wire,
+        )
+        .unwrap();
+        encode_h2_frame(
+            FRAME_CONTINUATION,
+            FLAG_END_HEADERS,
+            1,
+            &resp_hdr_block[mid..],
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut srv_wire,
+        )
+        .unwrap();
+        encode_h2_frame(
+            FRAME_DATA,
+            FLAG_END_STREAM,
+            1,
+            b"ok-payload",
+            DEFAULT_MAX_FRAME_SIZE,
+            &mut srv_wire,
+        )
+        .unwrap();
+
+        let mut events = Vec::new();
+        for chunk in srv_wire.chunks(5) {
+            conn.feed_bytes(chunk, &mut events).unwrap();
+        }
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], H2Event::Headers { stream_id: 1, .. }));
+        assert_eq!(
+            events[1],
+            H2Event::Data {
+                stream_id: 1,
+                data: b"ok-payload".to_vec(),
+                end_stream: true
+            }
+        );
+        // Client must have queued SETTINGS ACK + 2 WINDOW_UPDATE frames
+        assert!(!conn.take_tx().is_empty());
+    }
+}

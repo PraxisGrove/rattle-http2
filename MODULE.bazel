@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-http2: Sans-I/O RFC 9113 HTTP/2 binary framing, flow-control state machine, and RFC 7541 HPACK codec for Rattle."""
+
+module(
+    name = "rattle_http2",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

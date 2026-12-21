@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- HTTP/2 frame payload bound invariant: payload_len <= max_frame_size (RFC 9113 §4.2).
+abbrev pub valid_h2_frame_len : ℕ → ℕ → Bool
+valid_h2_frame_len payload_len max_frame_size = leb payload_len max_frame_size
